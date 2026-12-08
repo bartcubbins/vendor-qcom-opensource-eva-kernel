@@ -14,6 +14,8 @@
 #include <linux/iopoll.h>
 #include <linux/of.h>
 #include <linux/pm_qos.h>
+#include <linux/pm_domain.h>
+#include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
 #include <linux/workqueue.h>
@@ -78,6 +80,8 @@ static int __disable_regulator(struct iris_hfi_device *device,
 		const char *name);
 static int __enable_regulator(struct iris_hfi_device *device,
 		const char *name);
+static int __enable_gdsc(struct iris_hfi_device *device, const char *name);
+static int __disable_gdsc(struct iris_hfi_device *device, const char *name);
 static void __flush_debug_queue(struct iris_hfi_device *device, u8 *packet);
 static int __initialize_packetization(struct iris_hfi_device *device);
 static struct cvp_hal_session *__get_session(struct iris_hfi_device *device,
@@ -399,6 +403,86 @@ static int __dsp_shutdown(struct iris_hfi_device *device)
 	return rc;
 }
 
+#if (KERNEL_VERSION(6, 11, 0) > LINUX_VERSION_CODE)
+/* Core GDSC as seen in the EVA register space */
+#ifdef CONFIG_EVA_SUN
+#define CVP_CORE_GDSCR			CVP_CC_MVS0_GDSCR
+#else
+#define CVP_CORE_GDSCR			CVP_CC_MVS1_GDSCR
+#endif
+#define CVP_GDSC_PWR_ON_BMSK		BIT(31)
+#define CVP_GDSC_HW_CONTROL_BMSK	BIT(1)
+#define CVP_GDSC_POLL_TIMEOUT_US	1500
+
+/*
+ * Kernels before 6.11 have no dev_pm_genpd_set_hwmode(): flip the
+ * HW_CONTROL bit of the core GDSCR directly, as gdsc_set_hwmode() does.
+ * The register is accessed raw, because this runs from the power on path
+ * before device->power_enabled is set; the controller is powered by then.
+ */
+static int __set_core_gdsc_hwmode(struct iris_hfi_device *device, bool hw)
+{
+	void __iomem *gdscr;
+	u32 val;
+	int rc = 0;
+
+	gdscr = device->cvp_hal_data->register_base + CVP_CORE_GDSCR;
+
+	val = readl_relaxed(gdscr);
+	if (hw)
+		val |= CVP_GDSC_HW_CONTROL_BMSK;
+	else
+		val &= ~CVP_GDSC_HW_CONTROL_BMSK;
+	writel_relaxed(val, gdscr);
+	/* Make sure the mode switch is written before polling */
+	wmb();
+
+	/* Wait for the GDSC to go through a power down and up cycle */
+	udelay(1);
+
+	/* In SW mode the GDSC must be ON before the core can be accessed */
+	if (!hw)
+		rc = readl_poll_timeout(gdscr, val,
+				val & CVP_GDSC_PWR_ON_BMSK, 1,
+				CVP_GDSC_POLL_TIMEOUT_US);
+
+	return rc;
+}
+#endif
+
+/*
+ * Switch core GDSC between SW control and HW control (GenPD framework).
+ * Make sure controller GDSC and controller clock are ON before
+ * calling this function.
+ * Don't call this function from interrupt/atomic context.
+ * Used in place of __acquire_regulator/__hand_off_regulator.
+ */
+static int switch_core_gdsc_mode(struct iris_hfi_device *device,
+		enum core_gdsc_dest dest)
+{
+	int rc = 0;
+	struct power_domain_info *pd_info;
+
+	iris_hfi_for_each_pwr_domain(device, pd_info) {
+		if (!pd_info->has_hw_power_collapse)
+			continue;
+
+		dprintk(CVP_CORE, "Moving core GDSC to %s\n",
+			dest ? "HW control" : "SW control");
+#if (KERNEL_VERSION(6, 11, 0) <= LINUX_VERSION_CODE)
+		rc = dev_pm_genpd_set_hwmode(pd_info->pd_device, (bool)dest);
+#else
+		rc = __set_core_gdsc_hwmode(device, (bool)dest);
+#endif
+		if (rc)
+			dprintk(CVP_ERR, "Failed to move core GDSC to %s: %d\n",
+				dest ? "HW control" : "SW control", rc);
+		break;
+	}
+
+	return rc;
+}
+
 static int __acquire_regulator(struct regulator_info *rinfo,
 				struct iris_hfi_device *device)
 {
@@ -483,6 +567,9 @@ static int __take_back_regulators(struct iris_hfi_device *device)
 {
 	struct regulator_info *rinfo;
 	int rc = 0;
+
+	if (device->res->gdsc_framework_type)
+		return switch_core_gdsc_mode(device, TO_SW_CTRL);
 
 	iris_hfi_for_each_regulator(device, rinfo) {
 		rc = __acquire_regulator(rinfo, device);
@@ -2252,13 +2339,23 @@ static int __sys_set_power_control(struct iris_hfi_device *device,
 	bool enable)
 {
 	struct regulator_info *rinfo;
+	struct power_domain_info *pd_info;
 	bool supported = false;
 	struct cvp_hfi_cmd_sys_set_property_packet *pkt;
 
-	iris_hfi_for_each_regulator(device, rinfo) {
-		if (rinfo->has_hw_power_collapse) {
-			supported = true;
-			break;
+	if (device->res->gdsc_framework_type) {
+		iris_hfi_for_each_pwr_domain(device, pd_info) {
+			if (pd_info->has_hw_power_collapse) {
+				supported = true;
+				break;
+			}
+		}
+	} else {
+		iris_hfi_for_each_regulator(device, rinfo) {
+			if (rinfo->has_hw_power_collapse) {
+				supported = true;
+				break;
+			}
 		}
 	}
 
@@ -4145,6 +4242,10 @@ static void __deinit_regulators(struct iris_hfi_device *device)
 {
 	struct regulator_info *rinfo = NULL;
 
+	/* Power domains are attached/detached with platform resources */
+	if (device->res->gdsc_framework_type)
+		return;
+
 	iris_hfi_for_each_regulator_reverse(device, rinfo) {
 		if (rinfo->regulator) {
 			regulator_put(rinfo->regulator);
@@ -4157,6 +4258,10 @@ static int __init_regulators(struct iris_hfi_device *device)
 {
 	int rc = 0;
 	struct regulator_info *rinfo = NULL;
+
+	/* Power domains are attached/detached with platform resources */
+	if (device->res->gdsc_framework_type)
+		return 0;
 
 	iris_hfi_for_each_regulator(device, rinfo) {
 		rinfo->regulator = regulator_get(&device->res->pdev->dev,
@@ -4417,6 +4522,131 @@ static int __disable_regulator(struct iris_hfi_device *device,
 
 	dprintk(CVP_ERR, "%s regulator %s not found\n", __func__, name);
 	return -EINVAL;
+}
+
+/*
+ * Enable the requested power domain. If HW control is supported for it,
+ * take it back to SW control immediately: the GDSC may be put under HW
+ * control on enable, and HW may collapse it as there is no transaction
+ * on it yet. With core GDSC off, the core clock can't be turned on.
+ */
+static int __enable_power_domain(struct iris_hfi_device *device,
+		const char *name)
+{
+	int rc = 0;
+	struct power_domain_info *pd_info;
+
+	iris_hfi_for_each_pwr_domain(device, pd_info) {
+		if (strcmp(pd_info->name, name))
+			continue;
+
+		rc = pm_runtime_get_sync(pd_info->pd_device);
+		if (rc < 0) {
+			dprintk(CVP_ERR, "Failed to enable PD for %s: %d\n",
+					pd_info->name, rc);
+			pm_runtime_put_noidle(pd_info->pd_device);
+			return rc;
+		}
+
+		dprintk(CVP_PWR, "Enabled power domain %s\n", pd_info->name);
+
+		if (pd_info->has_hw_power_collapse) {
+			rc = switch_core_gdsc_mode(device, TO_SW_CTRL);
+			if (rc) {
+				dprintk(CVP_ERR,
+					"Failed to acquire core gdsc control to SW: %d\n",
+					rc);
+				pm_runtime_put_sync(pd_info->pd_device);
+				return rc;
+			}
+		}
+		return 0;
+	}
+
+	dprintk(CVP_ERR, "Power domain %s not found\n", name);
+	return -EINVAL;
+}
+
+static int __disable_power_domain(struct iris_hfi_device *device,
+		const char *name)
+{
+	int rc = 0;
+	struct power_domain_info *pd_info;
+
+	iris_hfi_for_each_pwr_domain_reverse(device, pd_info) {
+		if (strcmp(pd_info->name, name))
+			continue;
+
+		rc = pm_runtime_put_sync(pd_info->pd_device);
+		if (rc < 0) {
+			dprintk(CVP_ERR, "Failed to disable PD for %s: %d\n",
+					pd_info->name, rc);
+			return rc;
+		}
+
+		dprintk(CVP_PWR, "Disabled power domain %s\n", pd_info->name);
+		return 0;
+	}
+
+	dprintk(CVP_ERR, "Power domain %s not found\n", name);
+	return -EINVAL;
+}
+
+/*
+ * Enable "controller" or "core" GDSC through either the regulator
+ * framework ("cvp"/"cvp-core" supplies) or GenPD
+ * ("controller_pd"/"core_pd" power domains), per DT framework-type.
+ */
+static int __enable_gdsc(struct iris_hfi_device *device, const char *name)
+{
+	bool ctrl = !strcmp(name, "controller");
+	int rc;
+
+	if (device->res->gdsc_framework_type)
+		rc = __enable_power_domain(device,
+				ctrl ? "controller_pd" : "core_pd");
+	else
+		rc = __enable_regulator(device, ctrl ? "cvp" : "cvp-core");
+
+	if (rc)
+		dprintk(CVP_ERR, "Failed to enable %s gdsc: %d\n", name, rc);
+
+	return rc;
+}
+
+static int __disable_gdsc(struct iris_hfi_device *device, const char *name)
+{
+	bool ctrl = !strcmp(name, "controller");
+	int rc;
+
+	if (!device->res->gdsc_framework_type) {
+		rc = __disable_regulator(device, ctrl ? "cvp" : "cvp-core");
+		goto out;
+	}
+
+	if (ctrl) {
+		rc = __disable_power_domain(device, "controller_pd");
+		goto out;
+	}
+
+	/*
+	 * Take the core GDSC back to SW control before disabling it.
+	 * Otherwise the votes on the MMCX rail are not removed, which
+	 * may lead to power issues.
+	 */
+	rc = __disable_hw_power_collapse(device);
+	if (rc) {
+		/* Bring attention to this issue */
+		msm_cvp_res_handle_fatal_hw_error(device->res, true);
+		goto out;
+	}
+	rc = __disable_power_domain(device, "core_pd");
+
+out:
+	if (rc)
+		dprintk(CVP_ERR, "Failed to disable %s gdsc: %d\n", name, rc);
+
+	return rc;
 }
 
 static int __enable_subcaches(struct iris_hfi_device *device)
@@ -5578,7 +5808,7 @@ skip_xo_reset:
 	usleep_range(400, 500);
 
 	/* HPG 6.2.2 Step 6 */
-	__disable_regulator(device, "cvp");
+	__disable_gdsc(device, "controller");
 
 	/* HPG 6.2.2 Step 7 */
 	rc = msm_cvp_disable_unprepare_clk(device, "gcc_video_axi1");
@@ -5613,7 +5843,7 @@ static int __power_off_core(struct iris_hfi_device *device)
 				value);
 			call_iris_op(device, print_sbm_regs, device);
 		}
-		__disable_regulator(device, "cvp-core");
+		__disable_gdsc(device, "core");
 		msm_cvp_disable_unprepare_clk(device, "core_clk");
 		msm_cvp_disable_unprepare_clk(device, "video_cc_mvs1_clk_src");
 		return 0;
@@ -5622,7 +5852,7 @@ static int __power_off_core(struct iris_hfi_device *device)
 		 * HW_CONTROL PC disabled, then core is powered on for
 		 * CVP NoC access
 		 */
-		__disable_regulator(device, "cvp-core");
+		__disable_gdsc(device, "core");
                 msm_cvp_disable_unprepare_clk(device, "core_clk");
                 msm_cvp_disable_unprepare_clk(device, "video_cc_mvs1_clk_src");
                 return 0;
@@ -5701,7 +5931,7 @@ static int __power_off_core(struct iris_hfi_device *device)
 
 	__disable_hw_power_collapse(device);
 	usleep_range(100, 200);
-	__disable_regulator(device, "cvp-core");
+	__disable_gdsc(device, "core");
 	msm_cvp_disable_unprepare_clk(device, "core_clk");
 	msm_cvp_disable_unprepare_clk(device, "video_cc_mvs1_clk_src");
 	return 0;
@@ -5712,7 +5942,7 @@ static int __power_on_controller(struct iris_hfi_device *device)
 	int rc = 0;
 	CVPKERNEL_ATRACE_BEGIN("__power_on_controller");
 
-	rc = __enable_regulator(device, "cvp");
+	rc = __enable_gdsc(device, "controller");
 	if (rc) {
 		dprintk(CVP_ERR, "Failed to enable ctrler: %d\n", rc);
 		return rc;
@@ -5760,7 +5990,7 @@ static int __power_on_controller(struct iris_hfi_device *device)
 fail_enable_clk:
 	msm_cvp_disable_unprepare_clk(device, "gcc_video_axi1");
 fail_reset_clks:
-	__disable_regulator(device, "cvp");
+	__disable_gdsc(device, "controller");
 	return rc;
 }
 
@@ -5769,7 +5999,7 @@ static int __power_on_core(struct iris_hfi_device *device)
 	int rc = 0;
 	CVPKERNEL_ATRACE_BEGIN("__power_on_core");
 
-	rc = __enable_regulator(device, "cvp-core");
+	rc = __enable_gdsc(device, "core");
 	if (rc) {
 		dprintk(CVP_ERR, "Failed to enable core: %d\n", rc);
 		return rc;
@@ -5779,14 +6009,14 @@ static int __power_on_core(struct iris_hfi_device *device)
 	if (rc) {
 		dprintk(CVP_ERR, "Failed to enable video_cc_mvs1_clk_src:%d\n",
 			rc);
-		__disable_regulator(device, "cvp-core");
+		__disable_gdsc(device, "core");
 		return rc;
 	}
 
 	rc = msm_cvp_prepare_enable_clk(device, "core_clk");
 	if (rc) {
 		dprintk(CVP_ERR, "Failed to enable core_clk: %d\n", rc);
-		__disable_regulator(device, "cvp-core");
+		__disable_gdsc(device, "core");
 		return rc;
 	}
 
@@ -5865,7 +6095,10 @@ static int __enable_hw_power_collapse(struct iris_hfi_device *device)
 		return 0;
 	}
 
-	rc = __hand_off_regulators(device);
+	if (device->res->gdsc_framework_type)
+		rc = switch_core_gdsc_mode(device, TO_HW_CTRL);
+	else
+		rc = __hand_off_regulators(device);
 	if (rc) {
 		dprintk(CVP_WARN,
 			"%s : Failed to enable HW power collapse %d\n",
@@ -6004,7 +6237,7 @@ static int __power_on_controller_v1(struct iris_hfi_device *device)
 	int rc = 0;
 	CVPKERNEL_ATRACE_BEGIN("__power_on_controller_v1");
 
-	rc = __enable_regulator(device, "cvp");
+	rc = __enable_gdsc(device, "controller");
 	if (rc) {
 		dprintk(CVP_ERR, "Failed to enable ctrler: %d\n", rc);
 		return rc;
@@ -6071,7 +6304,7 @@ fail_enable_axi0c:
 fail_enable_axi0:
 	msm_cvp_disable_unprepare_clk(device, "sleep_clk");
 fail_reset_sleep:
-	__disable_regulator(device, "cvp");
+	__disable_gdsc(device, "controller");
 	CVPKERNEL_ATRACE_END("__power_on_controller_v1");
 	return rc;
 }
@@ -6081,7 +6314,7 @@ static int __power_on_core_v1(struct iris_hfi_device *device)
 	int rc = 0;
 	CVPKERNEL_ATRACE_BEGIN("__power_on_core_v1");
 
-	rc = __enable_regulator(device, "cvp-core");
+	rc = __enable_gdsc(device, "core");
 	if (rc) {
 		dprintk(CVP_ERR, "Failed to enable core: %d\n", rc);
 		return rc;
@@ -6116,7 +6349,7 @@ fail_enable_freerun:
 fail_enable_core:
 	msm_cvp_disable_unprepare_clk(device, "eva_cc_mvs0_clk_src");
 fail_enable_clk_src:
-	__disable_regulator(device, "cvp-core");
+	__disable_gdsc(device, "core");
 	return rc;
 }
 
@@ -6139,7 +6372,7 @@ static int __power_off_core_v1(struct iris_hfi_device *device)
 				value);
 			call_iris_op(device, print_sbm_regs, device);
 		}
-		__disable_regulator(device, "cvp-core");
+		__disable_gdsc(device, "core");
 		msm_cvp_disable_unprepare_clk(device, "core_clk");
 		return 0;
 	} else if (!(value & 0x2) && msm_cvp_fw_low_power_mode) {
@@ -6147,7 +6380,7 @@ static int __power_off_core_v1(struct iris_hfi_device *device)
 		 * HW_CONTROL PC disabled, then core is powered on for
 		 * CVP NoC access
 		 */
-		__disable_regulator(device, "cvp-core");
+		__disable_gdsc(device, "core");
                 msm_cvp_disable_unprepare_clk(device, "core_clk");
                 return 0;
 	}
@@ -6196,7 +6429,7 @@ static int __power_off_core_v1(struct iris_hfi_device *device)
 	/* HPG 3.4.4 step 6-7 */
 	__disable_hw_power_collapse(device);
 	usleep_range(100, 200);
-	__disable_regulator(device, "cvp-core");
+	__disable_gdsc(device, "core");
 	msm_cvp_disable_unprepare_clk(device, "core_clk");
 	return 0;
 }
@@ -6257,7 +6490,7 @@ static int __power_off_controller_v1(struct iris_hfi_device *device)
 	}
 
 	/* HPG 3.7 Step 13 and 14 */
-	__disable_regulator(device, "cvp");
+	__disable_gdsc(device, "controller");
 
 	/* Step #28: Override ARCG control to allow AXI0 clock pass through */
 	__write_register(device, CVP_AON_WRAPPER_CVP_NOC_ARCG_CONTROL, 0x1);
@@ -6390,7 +6623,10 @@ static int __enable_hw_power_collapse_v1(struct iris_hfi_device *device)
 		return 0;
 	}
 
-	rc = __hand_off_regulators(device);
+	if (device->res->gdsc_framework_type)
+		rc = switch_core_gdsc_mode(device, TO_HW_CTRL);
+	else
+		rc = __hand_off_regulators(device);
 	if (rc) {
 		dprintk(CVP_WARN,
 			"%s : Failed to enable HW power collapse %d\n",
@@ -6515,14 +6751,22 @@ static void __dump_noc_regs_v1(struct iris_hfi_device *device)
 	int rc = 0;
 
 	if (msm_cvp_fw_low_power_mode) {
-		iris_hfi_for_each_regulator(device, rinfo) {
-			if (strcmp(rinfo->name, "cvp-core"))
-				continue;
-			rc = __acquire_regulator(rinfo, device);
+		if (device->res->gdsc_framework_type) {
+			rc = switch_core_gdsc_mode(device, TO_SW_CTRL);
 			if (rc)
 				dprintk(CVP_WARN,
+					"%s, Failed to acquire core gdsc control to SW\n",
+					__func__);
+		} else {
+			iris_hfi_for_each_regulator(device, rinfo) {
+				if (strcmp(rinfo->name, "cvp-core"))
+					continue;
+				rc = __acquire_regulator(rinfo, device);
+				if (rc)
+					dprintk(CVP_WARN,
 						"%s, Failed to acquire regulator control: %s\n",
 						__func__, rinfo->name);
+			}
 		}
 	}
 	val = __read_register(device, CVP_CC_MVS0_GDSCR);
@@ -6583,11 +6827,19 @@ static void __dump_noc_regs_v1(struct iris_hfi_device *device)
 	__write_register(device, CVP_NOC_CORE_ERR_ERRCLR_LOW_OFFS, 0x1);
 
 	if (msm_cvp_fw_low_power_mode) {
-		iris_hfi_for_each_regulator(device, rinfo) {
-			if (strcmp(rinfo->name, "cvp-core"))
-				continue;
-			rc = __hand_off_regulator(rinfo);
+		if (device->res->gdsc_framework_type) {
+			rc = switch_core_gdsc_mode(device, TO_HW_CTRL);
+		} else {
+			iris_hfi_for_each_regulator(device, rinfo) {
+				if (strcmp(rinfo->name, "cvp-core"))
+					continue;
+				rc = __hand_off_regulator(rinfo);
+			}
 		}
+		if (rc)
+			dprintk(CVP_WARN,
+				"%s, Failed to hand off core gdsc control to HW\n",
+				__func__);
 	}
 	__write_register(device, CVP_WRAPPER_CORE_CLOCK_CONFIG, config);
 }
