@@ -1006,7 +1006,7 @@ int cvp_read_platform_resources_from_dt(
 		__func__, res->irq);
 
 	//Parsing for WD interrupt
-	res->irq_wd = platform_get_irq(pdev, 1);
+	res->irq_wd = platform_get_irq_optional(pdev, 1);
 
 	dprintk(CVP_CORE, "%s: res->irq_wd:%d \n",
 		__func__, res->irq_wd);
