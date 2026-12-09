@@ -6949,6 +6949,11 @@ static int __reset_ahb2axi_bridge_v2(struct iris_hfi_device *device)
 	struct reset_info *rcinfo;
 	int rc = 0;
 
+#ifdef CONFIG_EVA_KALAMA
+	if (device->power_enabled)
+		return 0;
+#endif
+
 	iris_hfi_for_each_reset_clock(device, rcinfo) {
 		if (!rcinfo->rst)
 			return -EINVAL;
@@ -7141,6 +7146,12 @@ static int __power_off_controller_v2(struct iris_hfi_device *device)
 			"DBLP Release: lpi_status %x\n", lpi_status);
 	}
 
+#ifdef CONFIG_EVA_KALAMA
+	__write_register(device, CVP_WRAPPER_AXI_CLOCK_CONFIG, 0x3);
+	__write_register(device, CVP_WRAPPER_QNS4PDXFIFO_RESET, 0x1);
+	__write_register(device, CVP_WRAPPER_QNS4PDXFIFO_RESET, 0x0);
+	__write_register(device, CVP_WRAPPER_AXI_CLOCK_CONFIG, 0x0);
+#endif
 	/* HPG 6.2.2 Step 5 */
 	msm_cvp_disable_unprepare_clk(device, "cvp_clk");
 

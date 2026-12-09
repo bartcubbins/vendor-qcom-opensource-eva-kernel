@@ -40,9 +40,10 @@ enum queue_state {
 #endif
 
 #if defined(CONFIG_EVA_KALAMA) && !defined(USE_PRESIL)
-#define CVP_SYNX_ENABLED 1
-#define CVP_MMRM_ENABLED 1
+#define CVP_EVA_V2 1
 #define CVP_FASTRPC_ENABLED 1
+#define CVP_DSP_ENABLED 1
+#define CVP_MMRM_ENABLED 1
 #endif	/* End of CONFIG_EVA_KALAMA */
 
 /*SYNX MMRM and FASTRPC are removed temporarily*/
